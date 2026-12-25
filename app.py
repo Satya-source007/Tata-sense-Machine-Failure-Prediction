@@ -3,10 +3,9 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
-from plotly.subplots import make_subplots
-import google.generativeai as genai
-import json
-import time
+from google import genai
+from google.genai import types, errors
+import html
 import io
 import warnings
 warnings.filterwarnings("ignore")
@@ -18,30 +17,71 @@ from sklearn.pipeline import Pipeline
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     classification_report, confusion_matrix, roc_auc_score,
-    roc_curve, precision_recall_curve, f1_score
+    roc_curve, precision_recall_curve
 )
+
+
+# ─────────────────────────── Constants ──────────────────────────────
+REQUIRED_COLS = [
+    'Type',
+    'Air temperature [K]',
+    'Process temperature [K]',
+    'Rotational speed [rpm]',
+    'Torque [Nm]',
+    'Tool wear [min]',
+    'Machine failure',
+]
+SENSOR_COLS = [c for c in REQUIRED_COLS if c not in ('Type', 'Machine failure')]
+CHAT_MAX_TURNS = 50  # keep session chat bounded
+
 
 # ─────────────────────────── CSV normalizer ─────────────────────────
 def normalize_columns(df):
-    """Rename common column variants so the rest of the app sees one consistent schema."""
-    rename_map = {
-        'Predicted_Machine_failure': 'Machine failure',
-        'machine failure':           'Machine failure',
-        'Machine_failure':           'Machine failure',
-        'failure':                   'Machine failure',
-    }
-    df = df.rename(columns=rename_map)
-    # Drop sub-failure flag columns that confuse the model
-    sub_cols = [c for c in df.columns if c in ['TWF','HDF','PWF','OSF','RNF']]
-    if sub_cols:
-        df = df.drop(columns=sub_cols)
-    # If still no Machine failure column, try to find any binary 0/1 column
-    if 'Machine failure' not in df.columns:
+    """Rename common column variants so the app sees one consistent schema."""
+    aliases = {c: [c.lower()] for c in REQUIRED_COLS}
+    aliases['Machine failure'] += ['machine_failure', 'failure', 'predicted_machine_failure']
+
+    for target, names in aliases.items():
+        if target in df.columns:
+            continue  # never create a second column with the same name
         for col in df.columns:
-            if df[col].dropna().isin([0,1]).all() and col not in ['id']:
-                df = df.rename(columns={col: 'Machine failure'})
+            if col.strip().lower() in names:
+                df = df.rename(columns={col: target})
                 break
     return df
+
+
+def prepare_training_frame(df):
+    """Coerce numerics, drop rows with missing required values, cast target to int."""
+    df = df.copy()
+    for c in SENSOR_COLS + ['Machine failure']:
+        df[c] = pd.to_numeric(df[c], errors='coerce')
+    df = df.dropna(subset=REQUIRED_COLS)
+    df['Type'] = df['Type'].astype(str)
+    return df
+
+
+def validate_training_data(df):
+    """Return an error message string, or None if the dataframe is trainable."""
+    missing = [c for c in REQUIRED_COLS if c not in df.columns]
+    if missing:
+        return f"Missing required columns: {', '.join(missing)}"
+    if len(df) < 50:
+        return "Dataset too small — need at least 50 rows."
+    y = df['Machine failure']
+    if y.isna().any():
+        return "Target column 'Machine failure' contains missing values."
+    vals = set(pd.to_numeric(y, errors='coerce').dropna().unique())
+    if not vals.issubset({0, 1}):
+        return "Target must be binary (0/1)."
+    if len(vals) < 2:
+        return "Target needs both classes (0 and 1) to train."
+    if int(pd.to_numeric(y, errors='coerce').sum()) < 10:
+        return "Too few failure samples (need at least 10) for a stratified split."
+    for c in SENSOR_COLS:
+        if df[c].isna().any():
+            return f"Column '{c}' contains missing values."
+    return None
 
 
 # ─────────────────────────── Page Config ────────────────────────────
@@ -196,13 +236,8 @@ st.markdown("""
         background: #0d1520 !important;
         border-right: 1px solid #1e3050;
     }
-    .stSidebar .stMarkdown { color: #8aabb8; }
 
-    /* Status tags */
-    .tag-safe { background: #0a3320; border: 1px solid #1a6640; color: #4ade80; padding: 2px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: 600; }
-    .tag-fail { background: #3a0a0a; border: 1px solid #8b2020; color: #f87171; padding: 2px 10px; border-radius: 20px; font-size: 0.75rem; font-weight: 600; }
-
-    /* Stbutton override */
+    /* Button override */
     .stButton > button {
         background: linear-gradient(135deg, #0060b0, #0080cc);
         color: white;
@@ -223,20 +258,17 @@ st.markdown("""
 
 
 # ─────────────────────────── Session state ──────────────────────────
-if "model_trained" not in st.session_state:
-    st.session_state.model_trained = False
-if "pipeline" not in st.session_state:
-    st.session_state.pipeline = None
-if "metrics" not in st.session_state:
-    st.session_state.metrics = {}
-if "chat_history" not in st.session_state:
-    st.session_state.chat_history = []
-if "df" not in st.session_state:
-    st.session_state.df = None
-if "feature_importance" not in st.session_state:
-    st.session_state.feature_importance = None
-if "predictions_log" not in st.session_state:
-    st.session_state.predictions_log = []
+defaults = {
+    "model_trained": False,
+    "pipeline": None,
+    "metrics": {},
+    "chat_history": [],
+    "df": None,
+    "predictions_log": [],
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 
 # ─────────────────────────── Data generation ────────────────────────
@@ -262,12 +294,12 @@ def generate_synthetic_data(n=10000, seed=42):
 
     df = pd.DataFrame({
         'id': range(n),
-        'Product ID': [f"{t}{np.random.randint(10000,99999)}" for t in product_types],
+        'Product ID': [f"{t}{np.random.randint(10000, 99999)}" for t in product_types],
         'Type': product_types,
         'Air temperature [K]': air_temp,
         'Process temperature [K]': proc_temp,
-        'Rotational speed [rpm]': rpm.clip(500, 3000),
-        'Torque [Nm]': torque.clip(5, 80),
+        'Rotational speed [rpm]': np.clip(rpm, 500, 3000),
+        'Torque [Nm]': np.clip(torque, 5, 80),
         'Tool wear [min]': tool_wear,
         'Machine failure': failure
     })
@@ -276,8 +308,7 @@ def generate_synthetic_data(n=10000, seed=42):
 
 # ─────────────────────────── Model training ─────────────────────────
 def train_model(df):
-    drop_cols = [c for c in ['id', 'Product ID'] if c in df.columns]
-    data = df.drop(columns=drop_cols).copy()
+    data = df[REQUIRED_COLS].copy()
     data['Temp_Diff'] = data['Process temperature [K]'] - data['Air temperature [K]']
     data['Power']     = data['Rotational speed [rpm]'] * data['Torque [Nm]']
     data = data.drop(columns=['Process temperature [K]'])
@@ -309,15 +340,14 @@ def train_model(df):
     y_pred      = pipeline.predict(X_val)
     y_pred_prob = pipeline.predict_proba(X_val)[:, 1]
     roc_auc     = roc_auc_score(y_val, y_pred_prob)
-    report      = classification_report(y_val, y_pred, output_dict=True)
+    report      = classification_report(y_val, y_pred, output_dict=True, zero_division=0)
     cm          = confusion_matrix(y_val, y_pred)
     fpr, tpr, _ = roc_curve(y_val, y_pred_prob)
-    prec, rec, _= precision_recall_curve(y_val, y_pred_prob)
+    prec, rec, _ = precision_recall_curve(y_val, y_pred_prob)
 
-    # Feature importance
-    cat_feats     = pipeline.named_steps['preprocessor'].transformers_[1][1].get_feature_names_out(cat_cols)
+    cat_feats      = pipeline.named_steps['preprocessor'].transformers_[1][1].get_feature_names_out(cat_cols)
     all_feat_names = np.concatenate([num_cols, cat_feats])
-    importances   = pipeline.named_steps['classifier'].feature_importances_
+    importances    = pipeline.named_steps['classifier'].feature_importances_
 
     metrics = {
         'roc_auc': roc_auc,
@@ -327,9 +357,6 @@ def train_model(df):
         'tpr': tpr,
         'prec': prec,
         'rec': rec,
-        'X_val': X_val,
-        'y_val': y_val,
-        'y_pred': y_pred,
         'y_pred_prob': y_pred_prob,
         'num_cols': num_cols,
         'feature_names': all_feat_names,
@@ -342,23 +369,26 @@ def train_model(df):
 
 
 # ─────────────────────────── Predict single ─────────────────────────
-def predict_single(pipeline, metrics, inputs: dict):
+def predict_single(pipeline, inputs: dict):
     df_in = pd.DataFrame([inputs])
     df_in['Temp_Diff'] = df_in['Process temperature [K]'] - df_in['Air temperature [K]']
     df_in['Power']     = df_in['Rotational speed [rpm]'] * df_in['Torque [Nm]']
     df_in = df_in.drop(columns=['Process temperature [K]'])
-    proba = pipeline.predict_proba(df_in)[0][1]
+    df_in['Type'] = df_in['Type'].astype(str)
+    proba = float(pipeline.predict_proba(df_in)[0][1])
     pred  = int(proba >= 0.5)
     return pred, proba
 
 
 # ─────────────────────────── Gemini ─────────────────────────────────
 def get_gemini_response(api_key: str, user_msg: str, context: str, history: list):
-    genai.configure(api_key=api_key)
-    model = genai.GenerativeModel("gemini-2.0-flash")
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(timeout=30_000),  # give up after 30 s
+    )
 
-    system_context = f"""You are TataSense AI, an expert industrial ML advisor for Tata Steel's 
-predictive maintenance system. You help engineers understand machine failure predictions, 
+    system_context = f"""You are TataSense AI, an expert industrial ML advisor for Tata Steel's
+predictive maintenance system. You help engineers understand machine failure predictions,
 model metrics, and operational insights.
 
 CURRENT MODEL CONTEXT:
@@ -372,13 +402,73 @@ Guidelines:
 - Keep responses under 250 words unless specifically asked for detail
 """
 
-    full_history = []
-    for turn in history[-6:]:  # keep last 6 turns for context
-        full_history.append({"role": turn["role"], "parts": [turn["content"]]})
+    full_history = [
+        types.Content(role=t["role"], parts=[types.Part(text=t["content"])])
+        for t in history[-6:]
+    ]
 
-    chat = model.start_chat(history=full_history)
-    response = chat.send_message(f"{system_context}\n\nUser question: {user_msg}")
-    return response.text
+    # If the first model is overloaded (503), try the backup model
+    models = ["gemini-3.5-flash-lite", "gemini-3.8-flash"]  # fastest first
+    for name in models:
+        try:
+            chat = client.chats.create(
+                model=name,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_context,
+                    thinking_config=types.ThinkingConfig(thinking_level="low"),
+                ),
+                history=full_history,
+            )
+            return chat.send_message(user_msg).text
+        except errors.ServerError as e:
+            if e.code != 503 or name == models[-1]:
+                raise
+
+
+def build_model_context():
+    if not st.session_state.model_trained:
+        return "Model Status: Not trained"
+    m = st.session_state.metrics
+    rep = m.get('report', {})
+
+    def _g(cls, key):
+        try:
+            return f"{rep[cls][key]:.3f}"
+        except Exception:
+            return 'N/A'
+
+    recent = st.session_state.predictions_log[-3:] if st.session_state.predictions_log else 'None'
+    return f"""
+Model Status: Trained
+ROC-AUC: {m.get('roc_auc', 'N/A')}
+Failure Recall: {_g('1', 'recall')}
+Failure Precision: {_g('1', 'precision')}
+Failure F1: {_g('1', 'f1-score')}
+Dataset Failure Rate: {m.get('failure_rate', 'N/A'):.1f}%
+Training samples: {m.get('n_train', 'N/A')} | Validation: {m.get('n_val', 'N/A')}
+Recent predictions: {recent}
+"""
+
+
+def chat_html(text: str) -> str:
+    """Escape user/model text and preserve line breaks for safe HTML rendering."""
+    return html.escape(str(text)).replace('\n', '<br>')
+
+
+# ─────────────────────────── Chart helper ───────────────────────────
+DARK_LAYOUT = dict(
+    paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
+    font_color='#8aabb8', title_font_color='#c8dff0',
+    legend=dict(bgcolor='rgba(0,0,0,0)'),
+    xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
+)
+COLOR_MAP = {'No Failure': '#00a2ff', 'Failure': '#f87171'}
+
+
+def with_sensor_cols(df):
+    return all(c in df.columns for c in
+               ['Process temperature [K]', 'Air temperature [K]',
+                'Torque [Nm]', 'Tool wear [min]', 'Type'])
 
 
 # ─────────────────────────── Sidebar ────────────────────────────────
@@ -409,13 +499,33 @@ with st.sidebar:
 
     if data_source == "Upload CSV":
         uploaded = st.file_uploader("Upload train.csv", type=["csv"])
-        if uploaded:
-            raw = pd.read_csv(uploaded)
-            st.session_state.df = normalize_columns(raw)
-            if 'Machine failure' not in st.session_state.df.columns:
-                st.error("❌ Could not find a failure column. Make sure your CSV has a 'Machine failure' or 'Predicted_Machine_failure' column.")
+        if uploaded is not None:
+            try:
+                raw = pd.read_csv(uploaded)
+            except Exception as e:
+                st.error(f"❌ Could not read CSV: {e}")
+                st.session_state.df = None
             else:
-                st.success(f"✅ Loaded {len(st.session_state.df):,} rows")
+                st.session_state.df = normalize_columns(raw)
+                if 'Machine failure' not in st.session_state.df.columns:
+                    st.error("❌ Could not find a failure column. Make sure your CSV has a 'Machine failure' or 'Predicted_Machine_failure' column.")
+                    st.session_state.df = None
+                elif not with_sensor_cols(st.session_state.df):
+                    missing = [c for c in REQUIRED_COLS if c not in st.session_state.df.columns]
+                    st.warning(f"⚠️ Loaded, but missing columns: {', '.join(missing)}")
+                else:
+                    st.success(f"✅ Loaded {len(st.session_state.df):,} rows")
+
+    # Forget the old model when the data source or uploaded file changes
+    if data_source != "Upload CSV":
+        data_sig = "synthetic"
+    else:
+        data_sig = uploaded.file_id if uploaded is not None else "no-file"
+    if st.session_state.get("data_sig") != data_sig:
+        st.session_state.data_sig = data_sig
+        st.session_state.model_trained = False
+        st.session_state.pipeline = None
+        st.session_state.metrics = {}
 
     st.markdown("---")
     gemini_key = st.text_input("🔑 Gemini API Key", type="password", placeholder="AIza...")
@@ -423,16 +533,40 @@ with st.sidebar:
         st.markdown("<div style='color:#4ade80; font-size:0.8rem;'>✓ Gemini key set</div>", unsafe_allow_html=True)
 
     st.markdown("---")
+
+    # ── FIXED train logic: pick dataframe first, validate, then train ──
     if st.button("⚡ Train / Retrain Model"):
-        if st.session_state.df is None or data_source == "Use synthetic demo data":
+        df_to_train = None
+        if data_source == "Use synthetic demo data":
             with st.spinner("Generating synthetic Tata Steel data..."):
-                st.session_state.df = generate_synthetic_data()
-        with st.spinner("Training Random Forest pipeline..."):
-            pip, met = train_model(st.session_state.df)
-            st.session_state.pipeline = pip
-            st.session_state.metrics  = met
-            st.session_state.model_trained = True
-        st.success("✅ Model trained!")
+                df_to_train = generate_synthetic_data()
+            st.session_state.df = df_to_train
+        else:
+            if st.session_state.df is None:
+                st.warning("⚠️ Upload a CSV first — or switch to synthetic demo data.")
+            else:
+                df_to_train = st.session_state.df
+
+        if df_to_train is not None:
+            missing = [c for c in REQUIRED_COLS if c not in df_to_train.columns]
+            if missing:
+                st.error(f"❌ Missing required columns: {', '.join(missing)}")
+            else:
+                prepared = prepare_training_frame(df_to_train)  # drops blank rows
+                problem = validate_training_data(prepared)
+                if problem:
+                    st.error(f"❌ {problem}")
+                else:
+                    with st.spinner("Training Random Forest pipeline..."):
+                        try:
+                            prepared['Machine failure'] = prepared['Machine failure'].astype(int)
+                            pip, met = train_model(prepared)
+                            st.session_state.pipeline = pip
+                            st.session_state.metrics  = met
+                            st.session_state.model_trained = True
+                            st.success(f"✅ Model trained — ROC-AUC {met['roc_auc']:.4f}")
+                        except Exception as e:
+                            st.error(f"❌ Training failed: {e}")
 
     st.markdown("""
     <div style='margin-top:20px; padding:12px; background:#0a1520; border-radius:8px; border:1px solid #1e3050;'>
@@ -447,12 +581,12 @@ with st.sidebar:
 
 
 # ─────────────────────────── Hero banner ────────────────────────────
-if st.session_state.model_trained:
-    _status_html = f'''<div style="color:#4ade80; font-size:0.85rem; font-weight:600;">&#x1F7E2; Model Active</div>
-            <div style="color:#5a8aa8; font-size:0.75rem;">ROC-AUC: {st.session_state.metrics.get("roc_auc", 0):.4f}</div>'''
+if st.session_state.model_trained and st.session_state.metrics:
+    _status_html = f"""<div style="color:#4ade80; font-size:0.85rem; font-weight:600;">🟢 Model Active</div>
+            <div style="color:#5a8aa8; font-size:0.75rem;">ROC-AUC: {st.session_state.metrics.get("roc_auc", 0):.4f}</div>"""
 else:
-    _status_html = '''<div style="color:#f59e0b; font-size:0.85rem; font-weight:600;">&#x26A0;&#xFE0F; Model Not Trained</div>
-            <div style="color:#5a8aa8; font-size:0.75rem;">Click &quot;Train Model&quot; in sidebar</div>'''
+    _status_html = """<div style="color:#f59e0b; font-size:0.85rem; font-weight:600;">⚠️ Model Not Trained</div>
+            <div style="color:#5a8aa8; font-size:0.75rem;">Click "Train Model" in sidebar</div>"""
 
 st.markdown(f"""
 <div class="hero-banner">
@@ -460,7 +594,7 @@ st.markdown(f"""
         <div>
             <div class="hero-title">Tata<span>Sense</span> &mdash; Machine Failure Intelligence</div>
             <div class="hero-sub">AI-powered predictive maintenance for industrial equipment · Powered by Random Forest + Gemini</div>
-            <div class="hero-badge">&#x1F3ED; Tata Steel · Production ML System</div>
+            <div class="hero-badge">🏭 Tata Steel · Production ML System</div>
         </div>
         <div style="text-align:right; margin-top:8px;">
             {_status_html}
@@ -480,8 +614,8 @@ if page == "🏠 Dashboard":
         <div style='background:#0d1520; border:1px solid #1e3050; border-radius:12px; padding:24px; margin-top:16px;'>
             <div style='color:#c8dff0; font-size:1rem; font-weight:600; margin-bottom:12px;'>About This System</div>
             <div style='color:#8aabb8; font-size:0.88rem; line-height:1.8;'>
-            This app implements the <b style='color:#c8dff0;'>Tata Steel Machine Failure Prediction</b> ML pipeline. 
-            It uses a <b style='color:#00a2ff;'>Random Forest Classifier</b> with engineered features 
+            This app implements the <b style='color:#c8dff0;'>Tata Steel Machine Failure Prediction</b> ML pipeline.
+            It uses a <b style='color:#00a2ff;'>Random Forest Classifier</b> with engineered features
             (<code>Power</code>, <code>Temp_Diff</code>) to predict equipment failures from sensor telemetry.<br><br>
             Key capabilities:<br>
             • <b>EDA insights</b> with interactive Plotly charts<br>
@@ -512,73 +646,59 @@ if page == "🏠 Dashboard":
                     <div class="metric-label">{label}</div>
                 </div>""", unsafe_allow_html=True)
 
-        st.markdown("<div class='section-header'>📡 Sensor Data Overview</div>", unsafe_allow_html=True)
-        c1, c2 = st.columns(2)
+        # ── Guard: only chart when the expected sensor columns exist ──
+        if df is None or not with_sensor_cols(df):
+            st.warning("⚠️ The loaded dataset is missing expected sensor columns — charts skipped. Required: " + ", ".join(REQUIRED_COLS))
+        else:
+            st.markdown("<div class='section-header'>📡 Sensor Data Overview</div>", unsafe_allow_html=True)
 
-        with c1:
-            _fail_col = 'Machine failure' if 'Machine failure' in df.columns else df.columns[-1]
-            fig = px.histogram(df, x='Torque [Nm]', color=_fail_col,
-                               color_discrete_map={0: '#00a2ff', 1: '#f87171'},
-                               nbins=40, barmode='overlay', opacity=0.75,
-                               title="Torque Distribution by Failure Status",
-                               labels={_fail_col: 'Failure'})
-            fig.update_layout(
-                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
-                font_color='#8aabb8', title_font_color='#c8dff0',
-                legend=dict(bgcolor='rgba(0,0,0,0)'),
-                xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
-            )
-            st.plotly_chart(fig, use_container_width=True)
+            # String target for discrete plotly coloring (fixes color_discrete_map being ignored)
+            df_viz = df.copy()
+            df_viz['Failure Status'] = df_viz['Machine failure'].map({0: 'No Failure', 1: 'Failure'})
 
-        with c2:
-            df_plot = df.copy()
-            df_plot['Temp_Diff'] = df_plot['Process temperature [K]'] - df_plot['Air temperature [K]']
-            _sample = df_plot.sample(min(2000,len(df_plot)), random_state=42)
-            fig2 = px.scatter(_sample,
-                              x='Temp_Diff', y='Torque [Nm]',
-                              color=_sample[_fail_col].astype(str),
-                              color_discrete_map={'0': '#00a2ff', '1': '#f87171'},
-                              title="Temperature Diff vs Torque (sampled 2k)",
-                              opacity=0.6,
-                              labels={'color': 'Failure'})
-            fig2.update_layout(
-                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
-                font_color='#8aabb8', title_font_color='#c8dff0',
-                legend=dict(bgcolor='rgba(0,0,0,0)'),
-                xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
-            )
-            st.plotly_chart(fig2, use_container_width=True)
+            c1, c2 = st.columns(2)
 
-        c3, c4 = st.columns(2)
-        with c3:
-            fig3 = px.histogram(df, x='Tool wear [min]', color=_fail_col,
-                                color_discrete_map={0: '#00a2ff', 1: '#f87171'},
-                                nbins=40, barmode='overlay', opacity=0.75,
-                                title="Tool Wear Distribution",
-                                labels={_fail_col: 'Failure'})
-            fig3.update_layout(
-                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
-                font_color='#8aabb8', title_font_color='#c8dff0',
-                legend=dict(bgcolor='rgba(0,0,0,0)'),
-                xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
-            )
-            st.plotly_chart(fig3, use_container_width=True)
+            with c1:
+                fig = px.histogram(df_viz, x='Torque [Nm]', color='Failure Status',
+                                   color_discrete_map=COLOR_MAP,
+                                   nbins=40, barmode='overlay', opacity=0.75,
+                                   title="Torque Distribution by Failure Status")
+                fig.update_layout(**DARK_LAYOUT)
+                st.plotly_chart(fig, width="stretch")
 
-        with c4:
-            fail_by_type = df.groupby('Type')[_fail_col].agg(['mean', 'count']).reset_index()
-            fail_by_type.columns = ['Type', 'Failure Rate', 'Count']
-            fail_by_type['Failure Rate'] = fail_by_type['Failure Rate'] * 100
-            fig4 = px.bar(fail_by_type, x='Type', y='Failure Rate',
-                          color='Type', text='Failure Rate',
-                          color_discrete_sequence=['#00a2ff', '#a855f7', '#f59e0b'],
-                          title="Failure Rate by Product Type (%)")
-            fig4.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
-            fig4.update_layout(
-                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
-                font_color='#8aabb8', title_font_color='#c8dff0', showlegend=False,
-                xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
-            )
-            st.plotly_chart(fig4, use_container_width=True)
+            with c2:
+                df_plot = df_viz.copy()
+                df_plot['Temp_Diff'] = df_plot['Process temperature [K]'] - df_plot['Air temperature [K]']
+                _sample = df_plot.sample(min(2000, len(df_plot)), random_state=42)
+                fig2 = px.scatter(_sample,
+                                  x='Temp_Diff', y='Torque [Nm]',
+                                  color='Failure Status',
+                                  color_discrete_map=COLOR_MAP,
+                                  title="Temperature Diff vs Torque (sampled 2k)",
+                                  opacity=0.6)
+                fig2.update_layout(**DARK_LAYOUT)
+                st.plotly_chart(fig2, width="stretch")
+
+            c3, c4 = st.columns(2)
+            with c3:
+                fig3 = px.histogram(df_viz, x='Tool wear [min]', color='Failure Status',
+                                    color_discrete_map=COLOR_MAP,
+                                    nbins=40, barmode='overlay', opacity=0.75,
+                                    title="Tool Wear Distribution")
+                fig3.update_layout(**DARK_LAYOUT)
+                st.plotly_chart(fig3, width="stretch")
+
+            with c4:
+                fail_by_type = df_viz.groupby('Type')['Machine failure'].agg(['mean', 'count']).reset_index()
+                fail_by_type.columns = ['Type', 'Failure Rate', 'Count']
+                fail_by_type['Failure Rate'] = fail_by_type['Failure Rate'] * 100
+                fig4 = px.bar(fail_by_type, x='Type', y='Failure Rate',
+                              color='Type', text='Failure Rate',
+                              color_discrete_sequence=['#00a2ff', '#a855f7', '#f59e0b'],
+                              title="Failure Rate by Product Type (%)")
+                fig4.update_traces(texttemplate='%{text:.1f}%', textposition='outside')
+                fig4.update_layout(**{**DARK_LAYOUT, 'showlegend': False})
+                st.plotly_chart(fig4, width="stretch")
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -609,13 +729,9 @@ elif page == "📊 Model Analytics":
                 ))
                 fig_roc.update_layout(
                     title="ROC Curve", xaxis_title="False Positive Rate",
-                    yaxis_title="True Positive Rate",
-                    paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
-                    font_color='#8aabb8', title_font_color='#c8dff0',
-                    legend=dict(bgcolor='rgba(0,0,0,0)'),
-                    xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
+                    yaxis_title="True Positive Rate", **DARK_LAYOUT
                 )
-                st.plotly_chart(fig_roc, use_container_width=True)
+                st.plotly_chart(fig_roc, width="stretch")
 
             with c2:
                 fig_pr = go.Figure()
@@ -626,13 +742,9 @@ elif page == "📊 Model Analytics":
                 ))
                 fig_pr.update_layout(
                     title="Precision-Recall Curve", xaxis_title="Recall",
-                    yaxis_title="Precision",
-                    paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
-                    font_color='#8aabb8', title_font_color='#c8dff0',
-                    legend=dict(bgcolor='rgba(0,0,0,0)'),
-                    xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
+                    yaxis_title="Precision", **DARK_LAYOUT
                 )
-                st.plotly_chart(fig_pr, use_container_width=True)
+                st.plotly_chart(fig_pr, width="stretch")
 
             st.markdown("<div class='section-header'>Classification Report</div>", unsafe_allow_html=True)
             report = m['report']
@@ -646,7 +758,7 @@ elif page == "📊 Model Analytics":
                     "F1-Score":  f"{report[cls]['f1-score']:.3f}",
                     "Support":   int(report[cls]['support'])
                 })
-            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+            st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True)
 
         with tab2:
             cm = m['cm']
@@ -665,13 +777,13 @@ elif page == "📊 Model Analytics":
             )
             col_cm, _ = st.columns([2, 1])
             with col_cm:
-                st.plotly_chart(fig_cm, use_container_width=True)
+                st.plotly_chart(fig_cm, width="stretch")
 
             tn, fp, fn, tp = cm.ravel()
             col_a, col_b, col_c = st.columns(3)
-            col_a.metric("True Positives (Caught Failures)", tp)
-            col_b.metric("False Negatives (Missed Failures)", fn, delta=f"-{fn}", delta_color="inverse")
-            col_c.metric("False Positives (False Alarms)", fp)
+            col_a.metric("True Positives (Caught Failures)", int(tp))
+            col_b.metric("False Negatives (Missed Failures)", int(fn), delta=f"-{int(fn)}", delta_color="inverse")
+            col_c.metric("False Positives (False Alarms)", int(fp))
 
         with tab3:
             feat_df = pd.DataFrame({
@@ -691,14 +803,12 @@ elif page == "📊 Model Analytics":
             fig_fi.update_layout(
                 title="Top 10 Feature Importances (Random Forest)",
                 xaxis_title="Relative Importance",
-                paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(15,26,45,0.8)',
-                font_color='#8aabb8', title_font_color='#c8dff0', height=400,
-                xaxis=dict(gridcolor='#1e3050'), yaxis=dict(gridcolor='#1e3050')
+                height=400, **DARK_LAYOUT
             )
-            st.plotly_chart(fig_fi, use_container_width=True)
+            st.plotly_chart(fig_fi, width="stretch")
             st.markdown("""
             <div style='background:#0a1520; border:1px solid #1e3050; border-radius:8px; padding:16px; font-size:0.83rem; color:#8aabb8; line-height:1.7;'>
-            🔑 <b style='color:#c8dff0;'>Power</b> (Speed × Torque) and <b style='color:#c8dff0;'>Temp_Diff</b> are engineered features that 
+            🔑 <b style='color:#c8dff0;'>Power</b> (Speed × Torque) and <b style='color:#c8dff0;'>Temp_Diff</b> are engineered features that
             capture physical strain and heat generation — key failure signatures.<br>
             🔑 <b style='color:#c8dff0;'>Tool Wear</b> is the strongest raw predictor, reflecting cumulative degradation.
             </div>""", unsafe_allow_html=True)
@@ -708,7 +818,7 @@ elif page == "📊 Model Analytics":
 # PAGE: LIVE PREDICTION
 # ════════════════════════════════════════════════════════════════════
 elif page == "🔍 Live Prediction":
-    if not st.session_state.model_trained:
+    if not st.session_state.model_trained or st.session_state.pipeline is None:
         st.info("👈 Train the model first from the sidebar.")
     else:
         st.markdown("<div class='section-header'>🔍 Real-time Machine Health Prediction</div>", unsafe_allow_html=True)
@@ -720,8 +830,8 @@ elif page == "🔍 Live Prediction":
             with c1:
                 machine_type  = st.selectbox("Machine Type", ['L', 'M', 'H'],
                                              help="L=Light, M=Medium, H=Heavy")
-                air_temp      = st.number_input("Air Temperature [K]", 295.0, 310.0, 300.0, step=0.1)
-                proc_temp     = st.number_input("Process Temperature [K]", 305.0, 315.0, 310.0, step=0.1)
+                air_temp      = st.number_input("Air Temperature [K]", 290.0, 320.0, 300.0, step=0.1)
+                proc_temp     = st.number_input("Process Temperature [K]", 295.0, 330.0, 310.0, step=0.1)
 
             with c2:
                 rpm           = st.number_input("Rotational Speed [rpm]", 500, 3000, 1500, step=10)
@@ -730,18 +840,18 @@ elif page == "🔍 Live Prediction":
             with c3:
                 tool_wear     = st.number_input("Tool Wear [min]", 0, 250, 100, step=1)
                 st.markdown("<br>", unsafe_allow_html=True)
-                submitted = st.form_submit_button("⚡ Predict Failure Risk", use_container_width=True)
+                submitted = st.form_submit_button("⚡ Predict Failure Risk", width="stretch")
 
         if submitted:
             inputs = {
-                'Type': machine_type,
-                'Air temperature [K]': air_temp,
-                'Process temperature [K]': proc_temp,
-                'Rotational speed [rpm]': rpm,
-                'Torque [Nm]': torque,
-                'Tool wear [min]': tool_wear
+                'Type': str(machine_type),
+                'Air temperature [K]': float(air_temp),
+                'Process temperature [K]': float(proc_temp),
+                'Rotational speed [rpm]': float(rpm),
+                'Torque [Nm]': float(torque),
+                'Tool wear [min]': float(tool_wear)
             }
-            pred, proba = predict_single(st.session_state.pipeline, st.session_state.metrics, inputs)
+            pred, proba = predict_single(st.session_state.pipeline, inputs)
 
             # Log prediction
             st.session_state.predictions_log.append({
@@ -784,7 +894,7 @@ elif page == "🔍 Live Prediction":
                         'steps': [
                             {'range': [0, 30],  'color': '#0a2818'},
                             {'range': [30, 60], 'color': '#2a1f0a'},
-                            {'range': [60, 100],'color': '#2a0a0a'},
+                            {'range': [60, 100], 'color': '#2a0a0a'},
                         ],
                         'threshold': {
                             'line': {'color': '#fbbf24', 'width': 3},
@@ -796,7 +906,7 @@ elif page == "🔍 Live Prediction":
                     height=240, margin=dict(t=30, b=10, l=20, r=20),
                     paper_bgcolor='rgba(0,0,0,0)', font_color='#8aabb8'
                 )
-                st.plotly_chart(fig_g, use_container_width=True)
+                st.plotly_chart(fig_g, width="stretch")
 
 
 # ════════════════════════════════════════════════════════════════════
@@ -817,20 +927,8 @@ elif page == "🤖 Gemini AI Chat":
         • "How does the model handle class imbalance?"
         </div>""", unsafe_allow_html=True)
     else:
-        # Build model context for Gemini
-        m = st.session_state.metrics if st.session_state.model_trained else {}
-        context = f"""
-Model Status: {"Trained" if st.session_state.model_trained else "Not trained"}
-ROC-AUC: {m.get('roc_auc', 'N/A')}
-Failure Recall: {m.get('report', {}).get('1', {}).get('recall', 'N/A')}
-Failure Precision: {m.get('report', {}).get('1', {}).get('precision', 'N/A')}
-Failure F1: {m.get('report', {}).get('1', {}).get('f1-score', 'N/A')}
-Dataset Failure Rate: {m.get('failure_rate', 'N/A')}%
-Training samples: {m.get('n_train', 'N/A')} | Validation: {m.get('n_val', 'N/A')}
-Recent predictions: {st.session_state.predictions_log[-3:] if st.session_state.predictions_log else 'None'}
-"""
+        context = build_model_context()
 
-        # Suggested prompts
         st.markdown("<div style='color:#8aabb8; font-size:0.8rem; margin-bottom:10px;'>💡 Suggested questions:</div>", unsafe_allow_html=True)
         suggestions = [
             "Explain the model metrics",
@@ -843,17 +941,19 @@ Recent predictions: {st.session_state.predictions_log[-3:] if st.session_state.p
             with col:
                 if st.button(sug, key=f"sug_{sug}"):
                     st.session_state.chat_history.append({"role": "user", "content": sug})
+                    st.session_state.chat_history = st.session_state.chat_history[-CHAT_MAX_TURNS:]
                     with st.spinner("TataSense AI thinking..."):
                         try:
                             reply = get_gemini_response(gemini_key, sug, context, st.session_state.chat_history[:-1])
                             st.session_state.chat_history.append({"role": "model", "content": reply})
+                            st.session_state.chat_history = st.session_state.chat_history[-CHAT_MAX_TURNS:]
                         except Exception as e:
-                            st.session_state.chat_history.append({"role": "model", "content": f"❌ Error: {str(e)}"})
+                            st.session_state.chat_history.append({"role": "model", "content": f"❌ Error: {e}"})
                     st.rerun()
 
         st.markdown("<hr style='border-color:#1e3050; margin:16px 0;'>", unsafe_allow_html=True)
 
-        # Chat history display
+        # Chat history display (escaped for safe HTML)
         chat_container = st.container()
         with chat_container:
             if not st.session_state.chat_history:
@@ -867,12 +967,12 @@ Recent predictions: {st.session_state.predictions_log[-3:] if st.session_state.p
                     if turn["role"] == "user":
                         st.markdown(f"""
                         <div class="user-label">You</div>
-                        <div class="chat-bubble-user">{turn['content']}</div>
+                        <div class="chat-bubble-user">{chat_html(turn['content'])}</div>
                         """, unsafe_allow_html=True)
                     else:
                         st.markdown(f"""
                         <div class="ai-label">⚙️ TataSense AI</div>
-                        <div class="chat-bubble-ai">{turn['content']}</div>
+                        <div class="chat-bubble-ai">{chat_html(turn['content'])}</div>
                         """, unsafe_allow_html=True)
 
         # Input
@@ -882,16 +982,17 @@ Recent predictions: {st.session_state.predictions_log[-3:] if st.session_state.p
                 user_input = st.text_input("", placeholder="Ask about machine health, model performance, or maintenance...",
                                            label_visibility="collapsed")
             with c2:
-                send = st.form_submit_button("Send ➤", use_container_width=True)
+                send = st.form_submit_button("Send ➤", width="stretch")
 
         if send and user_input.strip():
-            st.session_state.chat_history.append({"role": "user", "content": user_input})
+            st.session_state.chat_history.append({"role": "user", "content": user_input.strip()})
             with st.spinner("TataSense AI is analyzing..."):
                 try:
-                    reply = get_gemini_response(gemini_key, user_input, context, st.session_state.chat_history[:-1])
+                    reply = get_gemini_response(gemini_key, user_input.strip(), context, st.session_state.chat_history[:-1])
                     st.session_state.chat_history.append({"role": "model", "content": reply})
                 except Exception as e:
-                    st.session_state.chat_history.append({"role": "model", "content": f"❌ Gemini error: {str(e)}"})
+                    st.session_state.chat_history.append({"role": "model", "content": f"❌ Gemini error: {e}"})
+            st.session_state.chat_history = st.session_state.chat_history[-CHAT_MAX_TURNS:]
             st.rerun()
 
         if st.session_state.chat_history:
@@ -910,10 +1011,10 @@ elif page == "📋 Prediction Log":
     else:
         log_df = pd.DataFrame(st.session_state.predictions_log)
         st.markdown(f"<div style='color:#8aabb8; font-size:0.85rem; margin-bottom:12px;'>Total predictions this session: <b style='color:#00a2ff;'>{len(log_df)}</b></div>", unsafe_allow_html=True)
-        st.dataframe(log_df, use_container_width=True, hide_index=True)
+        st.dataframe(log_df, width="stretch", hide_index=True)
 
-        fail_count = (log_df['Prediction'] == 'FAILURE').sum()
-        safe_count = (log_df['Prediction'] == 'SAFE').sum()
+        fail_count = int((log_df['Prediction'] == 'FAILURE').sum())
+        safe_count = int((log_df['Prediction'] == 'SAFE').sum())
         col1, col2 = st.columns(2)
         with col1:
             fig_log = go.Figure(go.Pie(
@@ -927,7 +1028,7 @@ elif page == "📋 Prediction Log":
                 paper_bgcolor='rgba(0,0,0,0)', font_color='#8aabb8',
                 title_font_color='#c8dff0', height=280
             )
-            st.plotly_chart(fig_log, use_container_width=True)
+            st.plotly_chart(fig_log, width="stretch")
 
         buf = io.StringIO()
         log_df.to_csv(buf, index=False)
